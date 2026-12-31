@@ -44,7 +44,7 @@ setInterval(async () => {
   working = true;
   try {
     await runJobs(db, notify);
-    await sendAlerts(db);
+    if (await sendAlerts(db)) notify();
   } catch (e) {
     console.error('Job worker failed:', e);
   } finally {

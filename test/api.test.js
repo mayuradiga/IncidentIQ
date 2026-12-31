@@ -53,6 +53,8 @@ test('roles, incidents and automatic monitoring', async (t) => {
   await runChecks(db, down, () => {});
   await runChecks(db, down, () => {});
   assert.equal(await count(), 2, 'exactly one incident for the outage');
+  const [{ last_value: used }] = await db.query('SELECT last_value::int FROM incidents_id_seq');
+  assert.equal(used, 2, 'repeated failed checks do not use up incident numbers');
 
   // The monitor incident goes to the only developer.
   const list = async () => (await call('/incidents', 'GET', undefined, admin.token)).body;
@@ -76,6 +78,20 @@ test('roles, incidents and automatic monitoring', async (t) => {
   assert.equal(stats.unresolved, 1);
   assert.equal(stats.escalated, 1);
   assert.ok(stats.minutes_to_resolve >= 0);
+
+  // Status only moves forwards, and a rejected request changes nothing.
+  const open = `/incidents/${auto.id}`;
+  assert.equal((await call(open, 'PATCH', { status: 'open' }, admin.token)).status, 400);
+  assert.equal((await call(open, 'PATCH', { assigneeId: admin.user.id, status: 'nonsense' }, admin.token)).status, 400);
+  assert.equal((await list())[0].assignee, 'dev');
+  assert.equal((await call(open, 'PATCH', { status: 'acknowledged' }, admin.token)).status, 200);
+  assert.equal((await call(open, 'PATCH', { status: 'acknowledged' }, admin.token)).status, 409);
+
+  // Successful logins are never rate limited; repeated wrong passwords are.
+  const login = async (password) => (await call('/login', 'POST', { email: 'dev@example.com', password })).status;
+  for (let i = 0; i < 25; i++) assert.equal(await login('password123'), 200);
+  for (let i = 0; i < 20; i++) assert.equal(await login('wrong'), 401);
+  assert.equal(await login('wrong'), 429);
 
   // Alerts: only Slack and Discord addresses, retried until delivered.
   assert.equal((await call('/settings/alerts', 'PUT', { webhook: 'https://evil.example/x' }, admin.token)).status, 400);

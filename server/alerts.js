@@ -30,12 +30,15 @@ export async function sendAlerts(db, post = postWebhook) {
      WHERE id IN (SELECT id FROM alerts WHERE sent_at IS NULL AND run_at <= now() AND attempts < 5
                   ORDER BY id LIMIT 5 FOR UPDATE SKIP LOCKED)
      RETURNING id, message`);
+  let delivered = 0;
   for (const alert of alerts) {
     try {
       await post(setting.value, alert.message);
       await db.query('UPDATE alerts SET sent_at = now() WHERE id = $1', [alert.id]);
+      delivered++;
     } catch (e) {
       console.error(`Alert ${alert.id} not delivered: ${e.message}`);
     }
   }
+  return delivered;
 }

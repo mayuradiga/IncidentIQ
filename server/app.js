@@ -7,7 +7,6 @@ import { parseWebhook } from './alerts.js';
 import { DEMO } from './demo.js';
 
 const SEVERITIES = ['critical', 'high', 'medium', 'low'];
-const STATUSES = ['open', 'acknowledged', 'resolved'];
 
 export function createApp({ db, secret, notify = () => {}, demo = false }) {
   const app = express();
@@ -23,13 +22,15 @@ export function createApp({ db, secret, notify = () => {}, demo = false }) {
     user: { id: u.id, name: u.name, role: u.role },
   });
 
-  // Slows down password guessing: 20 attempts per address every 15 minutes.
+  // Slows down password guessing: 20 failed attempts per address every 15 minutes.
   const attempts = new Map();
   app.use(['/api/login', '/api/register'], (req, res, next) => {
     const now = Date.now();
     let entry = attempts.get(req.ip);
     if (!entry || entry.until < now) attempts.set(req.ip, (entry = { count: 0, until: now + 15 * 60_000 }));
-    if (++entry.count > 20) return fail(res, 429, 'Too many attempts. Try again later.');
+    if (entry.count >= 20) return fail(res, 429, 'Too many attempts. Try again later.');
+    entry.count++;
+    res.on('finish', () => { if (res.statusCode < 400) entry.count--; });
     next();
   });
 
@@ -127,23 +128,30 @@ export function createApp({ db, secret, notify = () => {}, demo = false }) {
     if (!incident) return fail(res, 404, 'Incident not found');
     const { status, assigneeId } = req.body ?? {};
     const lead = req.user.role !== 'developer';
+    let who;
     if (assigneeId !== undefined) {
       if (!lead) return fail(res, 403, 'Only admins and managers can assign');
-      const [who] = await db.query('SELECT id, name FROM users WHERE id = $1', [toId(assigneeId)]);
+      [who] = await db.query('SELECT id, name FROM users WHERE id = $1', [toId(assigneeId)]);
       if (!who) return fail(res, 400, 'Unknown user');
+    }
+    if (status !== undefined) {
+      if (!['acknowledged', 'resolved'].includes(status)) return fail(res, 400, 'Invalid status');
+      if (!lead && incident.assignee_id !== req.user.id) return fail(res, 403, 'Only the assignee can change status');
+    }
+    if (incident.status === 'resolved') return fail(res, 409, 'This incident is already resolved');
+    if (who) {
       await db.query('UPDATE incidents SET assignee_id = $1 WHERE id = $2', [who.id, id]);
       await log(id, req.user.id, `Assigned to ${who.name}`);
     }
     if (status !== undefined) {
-      if (!STATUSES.includes(status)) return fail(res, 400, 'Invalid status');
-      if (!lead && incident.assignee_id !== req.user.id) return fail(res, 403, 'Only the assignee can change status');
-      if (incident.status === 'resolved') return fail(res, 409, 'This incident is already resolved');
-      await db.query(
+      // The WHERE clause stops two people applying the same change at once.
+      const changed = await db.query(
         `UPDATE incidents SET status = $1,
-         acknowledged_at = CASE WHEN $1 = 'open' THEN acknowledged_at ELSE COALESCE(acknowledged_at, now()) END,
+         acknowledged_at = COALESCE(acknowledged_at, now()),
          resolved_at = CASE WHEN $1 = 'resolved' THEN now() END
-         WHERE id = $2`,
+         WHERE id = $2 AND status <> 'resolved' AND status <> $1 RETURNING id`,
         [status, id]);
+      if (!changed.length) return fail(res, 409, `This incident is already ${status}`);
       await log(id, req.user.id, `Changed status to ${status}`);
     }
     notify();

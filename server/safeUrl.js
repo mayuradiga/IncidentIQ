@@ -7,7 +7,7 @@ import https from 'node:https';
 
 const blocked = new net.BlockList();
 for (const [ip, bits] of [['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
-  ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.168.0.0', 16], ['224.0.0.0', 3]]) {
+  ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.168.0.0', 16], ['192.0.0.0', 24], ['198.18.0.0', 15], ['224.0.0.0', 3]]) {
   blocked.addSubnet(ip, bits, 'ipv4');
 }
 // IPv6: only global unicast (2000::/3) is allowed.
@@ -16,7 +16,8 @@ globalV6.addSubnet('2000::', 3, 'ipv6');
 
 export function isPublicIp(ip) {
   if (net.isIPv4(ip)) return !blocked.check(ip, 'ipv4');
-  return net.isIPv6(ip) && globalV6.check(ip, 'ipv6');
+  // 2002::/16 (6to4) can carry a private IPv4 address inside it.
+  return net.isIPv6(ip) && !/^2002:/i.test(ip) && globalV6.check(ip, 'ipv6');
 }
 
 export function parseUrl(raw) {

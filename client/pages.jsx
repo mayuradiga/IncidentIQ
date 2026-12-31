@@ -17,11 +17,13 @@ export function Overview({ data }) {
   const { stats, monitors, incidents } = data;
   if (!stats) return <p className="muted">Loading…</p>;
   const down = monitors.filter((m) => m.status === 'down').length;
+  const up = monitors.filter((m) => m.status === 'up').length;
+  const banner = down ? `${down} service(s) down` : !up ? 'No services checked yet' : up < monitors.length ? 'Some services are waiting for their first check' : 'All monitored services are operational';
   const tiles = [['Unresolved incidents', stats.unresolved], ['Monitors down', down], ['Escalated', stats.escalated],
     ['Time to acknowledge', time(stats.minutes_to_acknowledge)], ['Time to resolve', time(stats.minutes_to_resolve)]];
   return (
     <>
-      <div className={`banner ${down ? 'down' : 'up'}`}>{down ? `${down} service(s) down` : 'All monitored services are operational'}</div>
+      <div className={`banner ${down ? 'down' : up ? 'up' : 'card'}`}>{banner}</div>
       <div className="row">
         <a className="action" href="#/incidents">+ Report incident</a>
         <a className="action" href="#/monitors">View monitors</a>
@@ -190,6 +192,7 @@ export function StatusPage() {
   const down = monitors.some((m) => m.status === 'down');
   return (
     <main className="status">
+      <p><a href="#/">← Back to IncidentIQ</a></p>
       <h1>Service status</h1>
       <div className={`banner ${down ? 'down' : 'up'}`}>{!monitors.length ? 'No public services yet' : down ? 'Some services are down' : 'All systems operational'}</div>
       {monitors.map((m) => (

@@ -7,6 +7,8 @@ export async function createDb(dataDir) {
   if (process.env.DATABASE_URL) {
     const { default: pg } = await import('pg');
     const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+    // Hosted databases close idle connections; without this handler that crashes Node.
+    pool.on('error', (e) => console.error('Database connection dropped:', e.message));
     query = async (sql, params) => (await pool.query(sql, params)).rows;
     exec = (sql) => pool.query(sql);
     close = () => pool.end();

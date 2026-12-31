@@ -19,16 +19,7 @@ Incident management with uptime monitoring. Built with AI coding tools.
 
 ## Architecture
 
-```mermaid
-flowchart LR
-  B[React dashboard] -- REST + JWT --> A[Express API]
-  A -- Socket.IO: something changed --> B
-  A --> D[(PostgreSQL)]
-  M[Monitor loop] -- checks --> S[Your websites]
-  M --> D
-  W[Job worker] <--> D
-  W -- alerts --> H[Slack / Discord]
-```
+![Architecture diagram](docs/architecture.png)
 
 ## Demo login
 With `DEMO_LOGIN=true`, visitors can use `demo@example.com` / `demo-visitor`. It is a limited developer account.
