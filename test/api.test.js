@@ -5,7 +5,7 @@ import { createDb } from '../server/db.js';
 import { runChecks } from '../server/monitor.js';
 import { runJobs } from '../server/jobs.js';
 import { sendAlerts } from '../server/alerts.js';
-import { DEMO, setupDemo } from '../server/demo.js';
+import { DEMO, promoteAdmin, setupDemo } from '../server/demo.js';
 import { isPublicIp, parseUrl } from '../server/safeUrl.js';
 
 test('private addresses are rejected (SSRF protection)', () => {
@@ -114,6 +114,13 @@ test('roles, incidents and automatic monitoring', async (t) => {
   assert.equal((await post('/register', { name: 'Owner', email: 'o@example.com', password: 'password123' })).user.role, 'admin');
   const visitor = await post('/login', DEMO);
   assert.equal(visitor.user.role, 'developer');
+
+  await post('/register', { name: 'New', email: 'new@example.com', password: 'password123' });
+  await promoteAdmin(fresh, ' New@Example.com ');
+  await promoteAdmin(fresh, DEMO.email);
+  const roles = await fresh.query('SELECT email, role FROM users');
+  assert.equal(roles.find((u) => u.email === 'new@example.com').role, 'admin');
+  assert.equal(roles.find((u) => u.email === DEMO.email).role, 'developer');
 
   // The status page needs no login, shows only public monitors and hides URLs.
   assert.deepEqual((await call('/public/status', 'GET')).body, []);
