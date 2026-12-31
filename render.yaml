@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: incidentiq
+    runtime: node
+    plan: free
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: npm start
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: DEMO_LOGIN
+        value: "true"

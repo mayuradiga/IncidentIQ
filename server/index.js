@@ -7,8 +7,11 @@ import jwt from 'jsonwebtoken';
 import { Server } from 'socket.io';
 import { createApp } from './app.js';
 import { createDb } from './db.js';
+import { setupDemo } from './demo.js';
 import { checkUrl } from './safeUrl.js';
 import { runChecks } from './monitor.js';
+import { runJobs } from './jobs.js';
+import { sendAlerts } from './alerts.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 // The login secret comes from the environment, or is generated once and kept out of Git.
@@ -17,9 +20,12 @@ if (!process.env.JWT_SECRET && !existsSync(secretFile)) writeFileSync(secretFile
 const secret = process.env.JWT_SECRET || readFileSync(secretFile, 'utf8');
 
 const db = await createDb(`${root}data`);
+const demo = process.env.DEMO_LOGIN === 'true';
+await setupDemo(db, demo);
 let io;
 const notify = () => io.emit('changed');
-const app = createApp({ db, secret, notify });
+const app = createApp({ db, secret, notify, demo });
+app.set('trust proxy', 1); // hosting puts a proxy in front; needed for the real client address
 app.use(express.static(`${root}dist`));
 const server = http.createServer(app);
 io = new Server(server);
@@ -31,6 +37,20 @@ io.use((socket, next) => {
     next(new Error('unauthorized'));
   }
 });
+
+let working = false;
+setInterval(async () => {
+  if (working) return;
+  working = true;
+  try {
+    await runJobs(db, notify);
+    await sendAlerts(db);
+  } catch (e) {
+    console.error('Job worker failed:', e);
+  } finally {
+    working = false;
+  }
+}, 5_000);
 
 let checking = false;
 setInterval(async () => {

@@ -2,11 +2,14 @@ import express from 'express';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import { parseUrl } from './safeUrl.js';
+import { openIncident } from './incidents.js';
+import { parseWebhook } from './alerts.js';
+import { DEMO } from './demo.js';
 
 const SEVERITIES = ['critical', 'high', 'medium', 'low'];
 const STATUSES = ['open', 'acknowledged', 'resolved'];
 
-export function createApp({ db, secret, notify = () => {} }) {
+export function createApp({ db, secret, notify = () => {}, demo = false }) {
   const app = express();
   app.use(express.json());
 
@@ -20,6 +23,16 @@ export function createApp({ db, secret, notify = () => {} }) {
     user: { id: u.id, name: u.name, role: u.role },
   });
 
+  // Slows down password guessing: 20 attempts per address every 15 minutes.
+  const attempts = new Map();
+  app.use(['/api/login', '/api/register'], (req, res, next) => {
+    const now = Date.now();
+    let entry = attempts.get(req.ip);
+    if (!entry || entry.until < now) attempts.set(req.ip, (entry = { count: 0, until: now + 15 * 60_000 }));
+    if (++entry.count > 20) return fail(res, 429, 'Too many attempts. Try again later.');
+    next();
+  });
+
   app.post('/api/register', async (req, res) => {
     const name = text(req.body?.name, 80);
     const email = text(req.body?.email)?.toLowerCase();
@@ -27,10 +40,10 @@ export function createApp({ db, secret, notify = () => {} }) {
     if (!name || !email || typeof password !== 'string' || password.length < 8) {
       return fail(res, 400, 'Name, email and a password of at least 8 characters are required');
     }
-    // The first account becomes admin. Everyone after that starts as developer.
+    // The first real account becomes admin. Everyone after that starts as developer.
     const [user] = await db.query(
       `INSERT INTO users (name, email, password_hash, role)
-       VALUES ($1, $2, $3, CASE WHEN EXISTS (SELECT 1 FROM users) THEN 'developer' ELSE 'admin' END)
+       VALUES ($1, $2, $3, CASE WHEN EXISTS (SELECT 1 FROM users WHERE role = 'admin') THEN 'developer' ELSE 'admin' END)
        ON CONFLICT (email) DO NOTHING RETURNING *`,
       [name, email, await bcrypt.hash(password, 10)]);
     if (!user) return fail(res, 409, 'That email is already registered');
@@ -44,6 +57,28 @@ export function createApp({ db, secret, notify = () => {} }) {
       return fail(res, 401, 'Wrong email or password');
     }
     res.json(session(user));
+  });
+
+  app.get('/api/config', (req, res) => res.json({ demo: demo ? DEMO : null }));
+
+  // Uptime over the last 24 hours plus the latest 40 checks for the graphs.
+  const monitorsWithHistory = async () => {
+    const monitors = await db.query(
+      `SELECT m.*, (SELECT (100.0 * count(*) FILTER (WHERE up) / NULLIF(count(*), 0))::float
+         FROM checks c WHERE c.monitor_id = m.id AND checked_at > now() - interval '24 hours') AS uptime
+       FROM monitors m ORDER BY m.id`);
+    for (const m of monitors) {
+      m.history = (await db.query('SELECT up, ms, checked_at FROM checks WHERE monitor_id = $1 ORDER BY id DESC LIMIT 40', [m.id])).reverse();
+    }
+    return monitors;
+  };
+
+  // Public status page: only monitors marked public, and never their URLs.
+  app.get('/api/public/status', async (req, res) => {
+    const monitors = await monitorsWithHistory();
+    res.json(monitors.filter((m) => m.is_public).map((m) => ({
+      id: m.id, name: m.name, status: m.status, uptime: m.uptime, history: m.history,
+    })));
   });
 
   // Everything below needs a valid token. The role is read from the database each
@@ -67,7 +102,7 @@ export function createApp({ db, secret, notify = () => {} }) {
     const id = toId(req.params.id);
     const role = req.body?.role;
     if (!id || !['manager', 'developer'].includes(role)) return fail(res, 400, 'Role must be manager or developer');
-    const [user] = await db.query(`UPDATE users SET role = $1 WHERE id = $2 AND role <> 'admin' RETURNING id, name, role`, [role, id]);
+    const [user] = await db.query(`UPDATE users SET role = $1 WHERE id = $2 AND role <> 'admin' AND email <> $3 RETURNING id, name, role`, [role, id, DEMO.email]);
     if (!user) return fail(res, 404, 'User not found');
     notify();
     res.json(user);
@@ -80,7 +115,7 @@ export function createApp({ db, secret, notify = () => {} }) {
     const title = text(req.body?.title);
     const severity = req.body?.severity;
     if (!title || !SEVERITIES.includes(severity)) return fail(res, 400, 'Title and a valid severity are required');
-    const [incident] = await db.query('INSERT INTO incidents (title, severity) VALUES ($1, $2) RETURNING *', [title, severity]);
+    const incident = await openIncident(db, { title, severity });
     await log(incident.id, req.user.id, 'Created the incident');
     notify();
     res.status(201).json(incident);
@@ -104,12 +139,31 @@ export function createApp({ db, secret, notify = () => {} }) {
       if (!lead && incident.assignee_id !== req.user.id) return fail(res, 403, 'Only the assignee can change status');
       if (incident.status === 'resolved') return fail(res, 409, 'This incident is already resolved');
       await db.query(
-        `UPDATE incidents SET status = $1, resolved_at = CASE WHEN $1 = 'resolved' THEN now() END WHERE id = $2`,
+        `UPDATE incidents SET status = $1,
+         acknowledged_at = CASE WHEN $1 = 'open' THEN acknowledged_at ELSE COALESCE(acknowledged_at, now()) END,
+         resolved_at = CASE WHEN $1 = 'resolved' THEN now() END
+         WHERE id = $2`,
         [status, id]);
       await log(id, req.user.id, `Changed status to ${status}`);
     }
     notify();
     res.json({ ok: true });
+  });
+
+  app.get('/api/analytics', async (req, res) => {
+    const [summary] = await db.query(
+      `SELECT count(*)::int AS total,
+         count(*) FILTER (WHERE status <> 'resolved')::int AS unresolved,
+         count(*) FILTER (WHERE escalation_level > 0)::int AS escalated,
+         (avg(EXTRACT(EPOCH FROM acknowledged_at - created_at)) / 60)::float AS minutes_to_acknowledge,
+         (avg(EXTRACT(EPOCH FROM resolved_at - created_at)) / 60)::float AS minutes_to_resolve
+       FROM incidents`);
+    const bySeverity = await db.query('SELECT severity, count(*)::int AS count FROM incidents GROUP BY severity');
+    const byDay = await db.query(
+      `SELECT to_char(d, 'Dy') AS day, count(i.id)::int AS count
+       FROM generate_series(current_date - 6, current_date, interval '1 day') d
+       LEFT JOIN incidents i ON i.created_at::date = d::date GROUP BY d ORDER BY d`);
+    res.json({ ...summary, bySeverity, byDay });
   });
 
   app.get('/api/incidents/:id/events', async (req, res) => res.json(await db.query(
@@ -125,7 +179,41 @@ export function createApp({ db, secret, notify = () => {} }) {
     res.status(201).json({ ok: true });
   });
 
-  app.get('/api/monitors', async (req, res) => res.json(await db.query('SELECT * FROM monitors ORDER BY id')));
+  app.get('/api/monitors', async (req, res) => res.json(await monitorsWithHistory()));
+
+  app.patch('/api/monitors/:id', allow('admin', 'manager'), async (req, res) => {
+    if (typeof req.body?.isPublic !== 'boolean') return fail(res, 400, 'isPublic must be true or false');
+    await db.query('UPDATE monitors SET is_public = $1 WHERE id = $2', [req.body.isPublic, toId(req.params.id)]);
+    notify();
+    res.json({ ok: true });
+  });
+
+  // The webhook address is a secret, so it is never sent back to the browser.
+  app.get('/api/settings/alerts', allow('admin'), async (req, res) => {
+    const [setting] = await db.query(`SELECT 1 AS on FROM settings WHERE key = 'webhook'`);
+    const [counts] = await db.query(
+      `SELECT count(sent_at)::int AS sent, count(*) FILTER (WHERE sent_at IS NULL)::int AS pending FROM alerts`);
+    res.json({ configured: Boolean(setting), ...counts });
+  });
+
+  app.put('/api/settings/alerts', allow('admin'), async (req, res) => {
+    const raw = req.body?.webhook;
+    if (!raw) {
+      await db.query(`DELETE FROM settings WHERE key = 'webhook'`);
+      await db.query('DELETE FROM alerts WHERE sent_at IS NULL');
+    } else {
+      let url;
+      try {
+        url = parseWebhook(raw).href;
+      } catch (e) {
+        return fail(res, 400, e.message);
+      }
+      await db.query(`INSERT INTO settings (key, value) VALUES ('webhook', $1) ON CONFLICT (key) DO UPDATE SET value = $1`, [url]);
+      await db.query(`INSERT INTO alerts (message) VALUES ('IncidentIQ alerts are connected')`);
+    }
+    notify();
+    res.json({ ok: true });
+  });
 
   app.post('/api/monitors', allow('admin', 'manager'), async (req, res) => {
     const name = text(req.body?.name, 80);

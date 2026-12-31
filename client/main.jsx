@@ -1,31 +1,28 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { io } from 'socket.io-client';
+import { api } from './api.js';
+import { Incidents, Monitors, Overview, Settings, StatusPage, Team } from './pages.jsx';
 import './style.css';
 
-async function api(path, token, method = 'GET', body) {
-  const res = await fetch(`/api${path}`, {
-    method,
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-    body: body && JSON.stringify(body),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw Object.assign(new Error(data.error || 'Request failed'), { status: res.status });
-  return data;
-}
+const PAGES = { overview: ['Overview', Overview], incidents: ['Incidents', Incidents], monitors: ['Monitors', Monitors], team: ['Team', Team], settings: ['Settings', Settings] };
 
 function Login({ onLogin }) {
   const [isNew, setNew] = useState(false);
   const [error, setError] = useState('');
-  async function submit(e) {
+  const [demo, setDemo] = useState(null);
+  useEffect(() => { api('/config', '').then((c) => setDemo(c.demo)).catch(() => {}); }, []);
+  const tryDemo = () => api('/login', '', 'POST', demo).then(onLogin).catch((e) => setError(e.message));
+  async function send(e) {
     e.preventDefault();
     try {
       onLogin(await api(isNew ? '/register' : '/login', '', 'POST', Object.fromEntries(new FormData(e.target))));
     } catch (err) { setError(err.message); }
   }
   return (
-    <form className="card login" onSubmit={submit}>
+    <form className="card login" onSubmit={send}>
       <h1>IncidentIQ</h1>
+      <p className="muted">Monitor services. Respond to incidents.</p>
       {isNew && <input name="name" placeholder="Name" required />}
       <input name="email" type="email" placeholder="Email" required />
       <input name="password" type="password" placeholder="Password (8+ characters)" minLength="8" required />
@@ -33,70 +30,27 @@ function Login({ onLogin }) {
       <button type="button" className="link" onClick={() => { setNew(!isNew); setError(''); }}>
         {isNew ? 'I already have an account' : 'Create a new account'}
       </button>
+      {demo && <button type="button" className="ghost" onClick={tryDemo}>Try the demo</button>}
+      {demo && <p className="muted">Demo account: {demo.email} / {demo.password}</p>}
+      <a href="#/status">View public status page</a>
       {error && <p className="error">{error}</p>}
     </form>
   );
 }
 
-function Incident({ incident, users, me, token, version, run }) {
-  const [open, setOpen] = useState(false);
-  const [events, setEvents] = useState([]);
-  const lead = me.role !== 'developer';
-  const canMove = incident.status !== 'resolved' && (lead || incident.assignee_id === me.id);
-  useEffect(() => { if (open) run(async () => setEvents(await api(`/incidents/${incident.id}/events`, token))); }, [open, version]);
-  const patch = (body) => run(() => api(`/incidents/${incident.id}`, token, 'PATCH', body));
-  return (
-    <li className="card">
-      <div className="row">
-        <span className={`tag ${incident.severity}`}>{incident.severity}</span>
-        <button className="link title" onClick={() => setOpen(!open)}>#{incident.id} {incident.title}</button>
-        <span className="muted">{incident.status} · {incident.assignee || 'unassigned'}</span>
-      </div>
-      {open && (
-        <>
-          <div className="row">
-            {lead && (
-              <select value={incident.assignee_id || ''} onChange={(e) => patch({ assigneeId: Number(e.target.value) })}>
-                <option value="" disabled>Assign to…</option>
-                {users.map((u) => <option key={u.id} value={u.id}>{u.name} ({u.role})</option>)}
-              </select>
-            )}
-            {canMove && incident.status === 'open' && <button onClick={() => patch({ status: 'acknowledged' })}>Acknowledge</button>}
-            {canMove && <button onClick={() => patch({ status: 'resolved' })}>Resolve</button>}
-          </div>
-          <ul className="timeline">
-            {events.map((ev) => (
-              <li key={ev.id}><b>{ev.author || 'System'}</b> {ev.message} <span className="muted">{new Date(ev.created_at).toLocaleString()}</span></li>
-            ))}
-          </ul>
-          <form className="row" onSubmit={(e) => {
-            e.preventDefault();
-            const form = e.target;
-            run(async () => { await api(`/incidents/${incident.id}/comments`, token, 'POST', { message: form.message.value }); form.reset(); });
-          }}>
-            <input name="message" placeholder="Add a comment" required />
-            <button>Comment</button>
-          </form>
-        </>
-      )}
-    </li>
-  );
-}
-
-function Dashboard({ session, logout }) {
+function Dashboard({ session, logout, page, toggleTheme }) {
   const { token } = session;
-  const [data, setData] = useState({ incidents: [], monitors: [], users: [] });
+  const [data, setData] = useState({ incidents: [], monitors: [], users: [], stats: null });
   const [version, setVersion] = useState(0);
   const [error, setError] = useState('');
   const me = data.users.find((u) => u.id === session.user.id) || session.user;
-  const lead = me.role !== 'developer';
 
   const run = useCallback(async (action) => {
     try { setError(''); await action(); } catch (e) { if (e.status === 401) logout(); else setError(e.message); }
   }, [logout]);
   const load = useCallback(() => run(async () => {
-    const [incidents, monitors, users] = await Promise.all(['/incidents', '/monitors', '/users'].map((p) => api(p, token)));
-    setData({ incidents, monitors, users });
+    const [incidents, monitors, users, stats] = await Promise.all(['/incidents', '/monitors', '/users', '/analytics'].map((p) => api(p, token)));
+    setData({ incidents, monitors, users, stats });
     setVersion((v) => v + 1);
   }), [run, token]);
 
@@ -108,83 +62,49 @@ function Dashboard({ session, logout }) {
     return () => socket.close();
   }, [load, token]);
 
-  const submit = (path) => (e) => {
-    e.preventDefault();
-    const form = e.target;
-    run(async () => { await api(path, token, 'POST', Object.fromEntries(new FormData(form))); form.reset(); });
-  };
-
+  const pages = Object.keys(PAGES).filter((p) => p !== 'settings' || me.role === 'admin');
+  const current = pages.includes(page) ? page : 'overview';
+  const [title, Page] = PAGES[current];
   return (
-    <main>
-      <header className="row">
-        <h1>IncidentIQ</h1>
+    <div className="shell">
+      <nav>
+        <h2>IncidentIQ</h2>
+        {pages.map((p) => <a key={p} href={`#/${p}`} className={p === current ? 'active' : ''}>{PAGES[p][0]}</a>)}
+        <a href="#/status">Status page</a>
+        <span className="grow" />
         <span className="muted">{me.name} ({me.role})</span>
-        <button onClick={logout}>Log out</button>
-      </header>
-      {error && <p className="error">{error}</p>}
-
-      <h2>Monitors</h2>
-      {lead && (
-        <form className="row" onSubmit={submit('/monitors')}>
-          <input name="name" placeholder="Name" required />
-          <input name="url" type="url" placeholder="https://example.com" required />
-          <button>Add monitor</button>
-        </form>
-      )}
-      <ul>
-        {data.monitors.map((m) => (
-          <li className="card row" key={m.id}>
-            <span className={`tag ${m.status}`}>{m.status}</span>
-            <span className="title">{m.name}</span>
-            <span className="muted">{m.url}</span>
-            {lead && <button onClick={() => run(() => api(`/monitors/${m.id}`, token, 'DELETE'))}>Remove</button>}
-          </li>
-        ))}
-      </ul>
-
-      <h2>Incidents</h2>
-      <form className="row" onSubmit={submit('/incidents')}>
-        <input name="title" placeholder="What is broken?" required />
-        <select name="severity" defaultValue="medium">
-          {['critical', 'high', 'medium', 'low'].map((s) => <option key={s}>{s}</option>)}
-        </select>
-        <button>Report incident</button>
-      </form>
-      <ul>
-        {data.incidents.map((i) => <Incident key={i.id} incident={i} users={data.users} me={me} token={token} version={version} run={run} />)}
-      </ul>
-
-      {me.role === 'admin' && (
-        <>
-          <h2>Team</h2>
-          <ul>
-            {data.users.map((u) => (
-              <li className="card row" key={u.id}>
-                <span className="title">{u.name}</span>
-                {u.role === 'admin' ? <span className="muted">admin</span> : (
-                  <select value={u.role} onChange={(e) => run(() => api(`/users/${u.id}`, token, 'PATCH', { role: e.target.value }))}>
-                    <option>developer</option>
-                    <option>manager</option>
-                  </select>
-                )}
-              </li>
-            ))}
-          </ul>
-        </>
-      )}
-    </main>
+        <button className="ghost" onClick={toggleTheme}>Light / dark</button>
+        <button className="ghost" onClick={logout}>Log out</button>
+      </nav>
+      <main>
+        <h1>{title}</h1>
+        {error && <p className="error">{error}</p>}
+        <Page data={data} me={me} token={token} run={run} version={version} />
+      </main>
+    </div>
   );
 }
 
 function App() {
   const [session, setSession] = useState(() => JSON.parse(sessionStorage.getItem('session') || 'null'));
+  const [hash, setHash] = useState(location.hash);
+  const [theme, setTheme] = useState(() => localStorage.getItem('theme') || 'dark');
+  useEffect(() => {
+    const onChange = () => setHash(location.hash);
+    addEventListener('hashchange', onChange);
+    return () => removeEventListener('hashchange', onChange);
+  }, []);
+  useEffect(() => { document.documentElement.dataset.theme = theme; localStorage.setItem('theme', theme); }, [theme]);
   const save = useCallback((s) => {
     if (s) sessionStorage.setItem('session', JSON.stringify(s));
     else sessionStorage.removeItem('session');
     setSession(s);
   }, []);
   const logout = useCallback(() => save(null), [save]);
-  return session ? <Dashboard session={session} logout={logout} /> : <Login onLogin={save} />;
+  const page = hash.replace('#/', '');
+  if (page === 'status') return <StatusPage />;
+  if (!session) return <Login onLogin={save} />;
+  return <Dashboard session={session} logout={logout} page={page} toggleTheme={() => setTheme(theme === 'dark' ? 'light' : 'dark')} />;
 }
 
 createRoot(document.getElementById('root')).render(<App />);
